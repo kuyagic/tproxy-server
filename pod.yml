@@ -1,0 +1,22 @@
+name: tg-web-tproxy
+services:
+  app:
+    image: docker.io/kuyagic/tg-web-tproxy:latest
+    restart: unless-stopped
+    network_mode: host # default http port 8080
+    environment:
+      TPROXY_HOSTNAME: host.example.com
+      TPROXY_EXTRA_HOSTNAMES: alt-1.example.com,alt-2.example.com
+      TPROXY_SECRET: <openssl rand -hex 16>
+#      TPROXY_PUBLIC_ADDR: <server-public-ip>
+
+    volumes:
+      - ./data:/var/lib/tproxy
+      - ./site:/srv/tproxy-site:ro # must contain index.html
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/readyz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+

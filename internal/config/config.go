@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -125,6 +126,13 @@ type Config struct {
 	Timeouts         Timeouts  `json:"timeouts"`
 	Profiles         []Profile `json:"-"`
 	LegacyTokenDrain bool      `json:"-"`
+	// ExtraHostnames widens the accepted Host header (TPROXY_EXTRA_HOSTNAMES).
+	// Each alias is a full public origin: its bridge capability is derived from
+	// the alias hostname and the same profile secret.
+	ExtraHostnames []string `json:"-"`
+	// profileSecrets holds each profile's decoded secret so alias capabilities
+	// can be derived per request Host without exposing the secret elsewhere.
+	profileSecrets [][]byte `json:"-"`
 }
 
 type profileFile struct {
@@ -261,6 +269,10 @@ func Load(path string, profilesOverride ...string) (Config, error) {
 	if !filepath.IsAbs(result.TokenKeyFile) {
 		result.TokenKeyFile = filepath.Join(filepath.Dir(path), result.TokenKeyFile)
 	}
+	result.ExtraHostnames, err = ParseExtraHostnames(os.Getenv("TPROXY_EXTRA_HOSTNAMES"))
+	if err != nil {
+		return Config{}, err
+	}
 	if len(profilesOverride) > 1 {
 		return Config{}, errors.New("only one profiles override is allowed")
 	}
@@ -270,11 +282,12 @@ func Load(path string, profilesOverride ...string) (Config, error) {
 	if err := result.validate(); err != nil {
 		return Config{}, err
 	}
-	profiles, err := loadProfiles(result.ProfilesFile, result.PublicHostname, result.BasePath, result.Limits)
+	profiles, secrets, err := loadProfiles(result.ProfilesFile, result.PublicHostname, result.BasePath, result.Limits)
 	if err != nil {
 		return Config{}, err
 	}
 	result.Profiles = profiles
+	result.profileSecrets = secrets
 	return result, nil
 }
 
@@ -514,20 +527,20 @@ func validatePublicUpstream(raw string) error {
 	return nil
 }
 
-func loadProfiles(path, host, basePath string, limits Limits) ([]Profile, error) {
+func loadProfiles(path, host, basePath string, limits Limits) ([]Profile, [][]byte, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return nil, fmt.Errorf("profiles_file: %w", err)
+		return nil, nil, fmt.Errorf("profiles_file: %w", err)
 	}
 	extraPermissions := info.Mode().Perm() & 0077
 	credentialReadOnly := isSystemdCredential(path) &&
 		extraPermissions&0033 == 0
 	if extraPermissions != 0 && !credentialReadOnly {
-		return nil, errors.New("profiles_file must not be readable or writable by group or others")
+		return nil, nil, errors.New("profiles_file must not be readable or writable by group or others")
 	}
 	input, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() {
 		for i := range input {
@@ -538,45 +551,46 @@ func loadProfiles(path, host, basePath string, limits Limits) ([]Profile, error)
 	decoder := json.NewDecoder(bytes.NewReader(input))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&source); err != nil {
-		return nil, fmt.Errorf("decode profiles: %w", err)
+		return nil, nil, fmt.Errorf("decode profiles: %w", err)
 	}
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		return nil, errors.New("decode profiles: trailing data")
+		return nil, nil, errors.New("decode profiles: trailing data")
 	}
 	if len(source.Profiles) == 0 || len(source.Profiles) > limits.MaxProfiles {
-		return nil, fmt.Errorf("profiles must contain between 1 and %d entries", limits.MaxProfiles)
+		return nil, nil, fmt.Errorf("profiles must contain between 1 and %d entries", limits.MaxProfiles)
 	}
 	names := make(map[string]struct{})
 	capabilities := make(map[[sha256.Size]byte]struct{})
 	result := make([]Profile, 0, len(source.Profiles))
+	secrets := make([][]byte, 0, len(source.Profiles))
 	for _, input := range source.Profiles {
 		if input.Name == "" || len(input.Name) > 64 {
-			return nil, errors.New("profile name must contain 1-64 characters")
+			return nil, nil, errors.New("profile name must contain 1-64 characters")
 		}
 		if _, exists := names[input.Name]; exists {
-			return nil, fmt.Errorf("duplicate profile name %q", input.Name)
+			return nil, nil, fmt.Errorf("duplicate profile name %q", input.Name)
 		}
 		if err := validateLoopbackAddress(input.Backend); err != nil {
-			return nil, fmt.Errorf("profile %q backend: %w", input.Name, err)
+			return nil, nil, fmt.Errorf("profile %q backend: %w", input.Name, err)
 		}
 		carrierMode := input.CarrierMode.WithDefault()
 		if !carrierMode.Valid() {
-			return nil, fmt.Errorf("profile %q carrier_mode must be https, https-lanes, websocket, or websocket-lanes", input.Name)
+			return nil, nil, fmt.Errorf("profile %q carrier_mode must be https, https-lanes, websocket, or websocket-lanes", input.Name)
 		}
 		if err := validateProfileLimits(input.Limits, limits); err != nil {
-			return nil, fmt.Errorf("profile %q: %w", input.Name, err)
+			return nil, nil, fmt.Errorf("profile %q: %w", input.Name, err)
 		}
 		profileLimits := input.Limits.WithDefaults(limits)
 		secret, err := DecodeSecret(input.Secret)
 		if err != nil {
-			return nil, fmt.Errorf("profile %q: %w", input.Name, err)
+			return nil, nil, fmt.Errorf("profile %q: %w", input.Name, err)
 		}
 		capability := DeriveCapability(host, basePath, secret)
-		for i := range secret {
-			secret[i] = 0
-		}
 		if _, exists := capabilities[capability]; exists {
-			return nil, fmt.Errorf("duplicate capability for profile %q", input.Name)
+			for i := range secret {
+				secret[i] = 0
+			}
+			return nil, nil, fmt.Errorf("duplicate capability for profile %q", input.Name)
 		}
 		result = append(result, Profile{
 			Name:        input.Name,
@@ -585,10 +599,117 @@ func loadProfiles(path, host, basePath string, limits Limits) ([]Profile, error)
 			Capability:  capability,
 			Limits:      profileLimits,
 		})
+		secrets = append(secrets, secret)
 		names[input.Name] = struct{}{}
 		capabilities[capability] = struct{}{}
 	}
+	return result, secrets, nil
+}
+
+// ParseExtraHostnames turns a comma-separated TPROXY_EXTRA_HOSTNAMES value into
+// validated lowercase hostnames. The primary hostname is added by the caller;
+// duplicates and the primary value are dropped here.
+func ParseExtraHostnames(raw string) ([]string, error) {
+	var result []string
+	seen := make(map[string]struct{})
+	for _, entry := range strings.Split(raw, ",") {
+		host := strings.TrimSpace(entry)
+		if host == "" {
+			continue
+		}
+		host = strings.ToLower(host)
+		if err := ValidateHostname(host); err != nil {
+			return nil, fmt.Errorf("TPROXY_EXTRA_HOSTNAMES %q: %w", entry, err)
+		}
+		if _, exists := seen[host]; exists {
+			continue
+		}
+		seen[host] = struct{}{}
+		result = append(result, host)
+	}
 	return result, nil
+}
+
+// ProfileSecretsForTest returns a copy of each profile's decoded secret. It is
+// used by package tests that construct a config directly instead of Load.
+func (c Config) ProfileSecretsForTest() [][]byte {
+	result := make([][]byte, len(c.profileSecrets))
+	for i := range c.profileSecrets {
+		result[i] = append([]byte(nil), c.profileSecrets[i]...)
+	}
+	return result
+}
+
+// WithProfileSecretsForTest mirrors the secrets that Load would retain, so a
+// hand-built config can resolve alias capabilities in tests.
+func (c Config) WithProfileSecretsForTest(secrets [][]byte) Config {
+	c.profileSecrets = make([][]byte, len(secrets))
+	for i := range secrets {
+		c.profileSecrets[i] = append([]byte(nil), secrets[i]...)
+	}
+	return c
+}
+
+// HostAllowed reports whether a request Host header names the primary hostname
+// or one of the configured aliases. A :443 suffix is accepted for each.
+func (c Config) HostAllowed(host string) bool {
+	if host == c.PublicHostname || host == c.PublicHostname+":443" {
+		return true
+	}
+	for _, alias := range c.ExtraHostnames {
+		if host == alias || host == alias+":443" {
+			return true
+		}
+	}
+	return false
+}
+
+// Hostname returns the canonical hostname for a request Host header, or "" if
+// the host is not the primary or an alias.
+func (c Config) Hostname(host string) string {
+	if host == c.PublicHostname || host == c.PublicHostname+":443" {
+		return c.PublicHostname
+	}
+	for _, alias := range c.ExtraHostnames {
+		if host == alias || host == alias+":443" {
+			return alias
+		}
+	}
+	return ""
+}
+
+// MatchHostCapability returns the index of the profile whose capability for the
+// given canonical hostname equals value, or -1. The primary hostname compares
+// its preloaded Capability; aliases derive from the retained profile secret.
+func (c Config) MatchHostCapability(host string, value []byte) int {
+	if len(value) != sha256.Size {
+		return -1
+	}
+	if host == "" {
+		return -1
+	}
+	alias := host != c.PublicHostname
+	if alias && !c.HostAllowed(host) {
+		return -1
+	}
+	matched := -1
+	for i := range c.Profiles {
+		var candidate [sha256.Size]byte
+		switch {
+		case !alias:
+			candidate = c.Profiles[i].Capability
+		case i < len(c.profileSecrets):
+			candidate = DeriveCapability(host, c.BasePath, c.profileSecrets[i])
+		default:
+			// Without the retained secret the only safe alias candidate is a
+			// value no 32-byte capability can equal.
+			candidate = [sha256.Size]byte{}
+		}
+		if subtle.ConstantTimeCompare(value, candidate[:]) == 1 {
+			matched = i
+		}
+	}
+	return matched
 }
 
 func validateProfileLimits(value ProfileLimits, global Limits) error {

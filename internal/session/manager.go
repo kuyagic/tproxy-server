@@ -160,6 +160,19 @@ func (m *Manager) MatchCapability(value []byte) *config.Profile {
 	return &m.config.Profiles[matched]
 }
 
+// MatchCapabilityForHost matches the capability derived for the request
+// hostname (primary or alias) without falling back to another hostname's table.
+func (m *Manager) MatchCapabilityForHost(host string, value []byte) *config.Profile {
+	if len(value) != sha256.Size {
+		return nil
+	}
+	index := m.config.MatchHostCapability(host, value)
+	if index < 0 {
+		return nil
+	}
+	return &m.config.Profiles[index]
+}
+
 func (m *Manager) IssueBootstrap(profile *config.Profile, clientIP string) (string, error) {
 	if profile == nil {
 		return "", ErrAuthentication
@@ -168,6 +181,33 @@ func (m *Manager) IssueBootstrap(profile *config.Profile, clientIP string) (stri
 	if profile == nil {
 		return "", ErrAuthentication
 	}
+	return m.issueBootstrap(profile, clientIP)
+}
+
+// IssueBootstrapForHost issues a bootstrap for profile after re-checking that
+// profile belongs to the manager's configuration. Authorization of the
+// presented capability happens in the caller against the request hostname: an
+// alias hostname derives its own capability from the same profile secret, so
+// the primary capability table alone would reject it.
+func (m *Manager) IssueBootstrapForHost(profile *config.Profile, clientIP string) (string, error) {
+	return m.issueBootstrap(profile, clientIP)
+}
+
+func (m *Manager) issueBootstrap(profile *config.Profile, clientIP string) (string, error) {
+	if profile == nil {
+		return "", ErrAuthentication
+	}
+	index := -1
+	for i := range m.config.Profiles {
+		if &m.config.Profiles[i] == profile {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return "", ErrAuthentication
+	}
+	profile = &m.config.Profiles[index]
 	now := time.Now()
 	token, hash, err := m.newToken(TokenBootstrap)
 	if err != nil {

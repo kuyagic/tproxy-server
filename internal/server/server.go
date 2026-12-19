@@ -148,7 +148,11 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 {
 		s.setReadDeadline(w)
 	}
-	if r.Host != s.config.PublicHostname && r.Host != s.config.PublicHostname+":443" {
+	// TPROXY_EXTRA_HOSTNAMES (comma-separated) lets additional SNI domains that
+	// HAProxy routes to this relay act as full public origins: each alias gets
+	// its own bridge capability derived from the alias hostname and the same
+	// profile secret, and the bridge page uses that alias as its relay origin.
+	if !s.config.HostAllowed(r.Host) {
 		s.serveNotFound(w, r)
 		return
 	}
@@ -169,13 +173,18 @@ func (s *Server) serveBridge(w http.ResponseWriter, r *http.Request, profile *co
 		s.serveNotFound(w, r)
 		return
 	}
-	token, err := s.manager.IssueBootstrap(profile, clientIP)
+	hostname := s.config.Hostname(r.Host)
+	if hostname == "" {
+		s.serveNotFound(w, r)
+		return
+	}
+	token, err := s.manager.IssueBootstrapForHost(profile, clientIP)
 	if err != nil {
 		s.serveNotFound(w, r)
 		return
 	}
 	page, err := bridge.Render(
-		s.config.PublicHostname,
+		hostname,
 		s.config.BasePath,
 		token,
 		string(profile.CarrierMode.WithDefault()),

@@ -1,0 +1,51 @@
+# Two deployment modes:
+#
+#   A) host networking (default, simplest): relay + MTProxy share the host
+#      netns, so HAProxy on the host can reach 127.0.0.1:8080.
+#
+#        docker compose up -d
+#
+#   B) non-host: the relay is only reachable through loopback and rejects
+#      non-loopback peers, so HAProxy MUST share the relay's network namespace.
+#      Start HAProxy with `network_mode: "service:tproxy-server"` (Docker) or
+#      the same pod (Podman):
+#
+#        podman pod create --name tproxy -p 443:443 -p 80:80
+#        podman run -d --pod tproxy ... haproxy-image
+#        podman run -d --pod tproxy --name tproxy-server \
+#          -e TPROXY_HOSTNAME=... -e TPROXY_SECRET=... tproxy-server-image
+#      Do NOT use `ports: "8080:8080"` on a bridge network: userland
+#      forwarding makes the peer look non-loopback and the relay returns
+#      400 "request did not arrive through loopback proxy".
+#
+# HAProxy only needs to forward the Host header and a single X-Forwarded-For
+# value; it can connect to 127.0.0.1:${TPROXY_LISTEN_PORT:-8080}.
+services:
+  tproxy-server:
+    image: docker.io/kuyagic/tg-web-tproxy:latest
+    build: .
+    container_name: tproxy-server
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      TPROXY_HOSTNAME: ${TPROXY_HOSTNAME:-proxy.example.com}
+      TPROXY_EXTRA_HOSTNAMES: ${TPROXY_EXTRA_HOSTNAMES:-alt.example.com}
+      TPROXY_SECRET: ${TPROXY_SECRET:?set TPROXY_SECRET in .env}
+      TPROXY_PUBLIC_ADDR: ${TPROXY_PUBLIC_ADDR:-}
+      # Both are overridable; defaults shown.
+      TPROXY_LISTEN: ${TPROXY_LISTEN:-127.0.0.1:8080}
+      TPROXY_ADMIN_LISTEN: ${TPROXY_ADMIN_LISTEN:-127.0.0.1:8081}
+      MTPROXY_PORT: ${MTPROXY_PORT:-2398}
+      MTPROXY_STATS_PORT: ${MTPROXY_STATS_PORT:-8888}
+    volumes:
+      - tproxy-data:/var/lib/tproxy
+      - ./site:/srv/tproxy-site:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS \"http://${TPROXY_ADMIN_LISTEN:-127.0.0.1:8081}/readyz\" || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  tproxy-data: {}

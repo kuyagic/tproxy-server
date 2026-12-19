@@ -1,0 +1,12 @@
+.git
+.gitignore
+*.md
+deploy/
+scripts/
+Dockerfile
+.dockerignore
+Dockerfile.dockerignore
+/coverage.out
+/*.test
+/*.prof
+.DS_Store

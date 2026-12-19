@@ -21,7 +21,23 @@ func (s *Server) bridgeProfile(r *http.Request) *config.Profile {
 	if err != nil {
 		return nil
 	}
-	return s.manager.MatchCapability(value)
+	if host := s.config.Hostname(r.Host); host != "" {
+		return s.manager.MatchCapabilityForHost(host, value)
+	}
+	return nil
+}
+
+// hostCapabilityMatches reports whether any value in the request metadata is an
+// authentic bridge capability for the request's own Host header. Aliases derive
+// their capability from the alias hostname, so the primary hostname's
+// capability alone is not enough: a bridge URL minted for one hostname must
+// stay a 404 rather than fall through to the public site on another.
+func (s *Server) hostCapabilityMatches(r *http.Request, value []byte) bool {
+	host := s.config.Hostname(r.Host)
+	if host == "" {
+		return false
+	}
+	return s.config.MatchHostCapability(host, value) >= 0
 }
 
 // Inspect metadata before interpreting credential syntax. Parsing only the
@@ -29,19 +45,19 @@ func (s *Server) bridgeProfile(r *http.Request) *config.Profile {
 // headers, malformed queries, cookies, referrers, or wrong-path requests. Bodies
 // and trailers are deliberately not read: public uploads must remain streaming.
 func (s *Server) hasInternalSecret(r *http.Request) bool {
-	scan := secretScan{manager: s.manager}
+	scan := secretScan{manager: s.manager, matchHost: s.hostCapabilityMatches}
 	if scan.carrierCredential(r, s.config.LegacyTokenDrain) {
 		return true
 	}
-	if scan.contains(r.URL.String()) || scan.contains(r.Host) {
+	if scan.contains(r, r.URL.String()) || scan.contains(r, r.Host) {
 		return true
 	}
 	for name, values := range r.Header {
-		if scan.contains(name) {
+		if scan.contains(r, name) {
 			return true
 		}
 		for _, value := range values {
-			if scan.contains(value) {
+			if scan.contains(r, value) {
 				return true
 			}
 		}
@@ -76,9 +92,10 @@ func (scan *secretScan) carrierCredential(r *http.Request, drain bool) bool {
 // choose that metadata before any limit applies, and only an authentic secret
 // may change the response, so a window must not allocate or rekey the MAC.
 type secretScan struct {
-	manager *session.Manager
-	tokens  *session.TokenClassifier
-	decoded []byte
+	manager   *session.Manager
+	tokens    *session.TokenClassifier
+	decoded   []byte
+	matchHost func(*http.Request, []byte) bool
 }
 
 func (scan *secretScan) classifier() *session.TokenClassifier {
@@ -94,7 +111,7 @@ func (scan *secretScan) signed(token string) bool {
 	return err == nil && n == len(decoded) && scan.classifier().Signed(decoded[:])
 }
 
-func (scan *secretScan) contains(text string) bool {
+func (scan *secretScan) contains(r *http.Request, text string) bool {
 	// Decode individual escapes so a malformed escape elsewhere cannot hide a
 	// capability. Do not parse/re-encode the public query: even malformed query
 	// strings belong to the application when they carry no authentic secret.
@@ -117,7 +134,7 @@ func (scan *secretScan) contains(text string) bool {
 		if i < len(text) && base64Byte(text[i]) {
 			continue
 		}
-		if scan.containsInRun(text[start:i]) {
+		if scan.containsInRun(r, text[start:i]) {
 			return true
 		}
 		start = i + 1
@@ -129,7 +146,7 @@ func (scan *secretScan) contains(text string) bool {
 // run decoded from phase, at 3*j: whole quanta map to whole byte triples, and
 // the window's 43rd character contributes only the two bits lenient decoding
 // keeps. So four decodes of the run cover every offset.
-func (scan *secretScan) containsInRun(run string) bool {
+func (scan *secretScan) containsInRun(r *http.Request, run string) bool {
 	const windowChars, windowBytes = 43, 32
 	if len(run) < windowChars {
 		return false
@@ -151,12 +168,22 @@ func (scan *secretScan) containsInRun(run string) bool {
 		for offset := 0; offset+windowBytes <= n; offset += 3 {
 			value := decoded[offset : offset+windowBytes]
 			if tokens.Classify(value) != session.TokenExternal ||
-				scan.manager.MatchCapability(value) != nil {
+				scan.matchCapability(r, value) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// matchCapability recognizes an authentic bridge capability for this request's
+// own hostname (primary or alias) before falling back to the primary capability
+// table when the Host is unknown.
+func (scan *secretScan) matchCapability(r *http.Request, value []byte) bool {
+	if scan.matchHost != nil && scan.matchHost(r, value) {
+		return true
+	}
+	return scan.manager.MatchCapability(value) != nil
 }
 
 func base64Byte(value byte) bool {
