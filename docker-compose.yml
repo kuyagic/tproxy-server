@@ -36,6 +36,8 @@ services:
       TPROXY_LISTEN: ${TPROXY_LISTEN:-127.0.0.1:8080}
       TPROXY_ADMIN_LISTEN: ${TPROXY_ADMIN_LISTEN:-127.0.0.1:8081}
       MTPROXY_PORT: ${MTPROXY_PORT:-2398}
+      # MTProxy -H listener bind address; empty = all interfaces (exposes 2398).
+      MTPROXY_BIND_ADDR: ${MTPROXY_BIND_ADDR:-127.0.0.1}
       MTPROXY_STATS_PORT: ${MTPROXY_STATS_PORT:-8888}
     volumes:
       - tproxy-data:/var/lib/tproxy

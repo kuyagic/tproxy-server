@@ -33,11 +33,13 @@ ARG MTPROXY_COMMIT
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl build-essential libssl-dev zlib1g-dev \
  && rm -rf /var/lib/apt/lists/*
+COPY patches/ /tmp/patches/
 RUN curl --fail --silent --show-error --location \
       "https://github.com/TelegramMessenger/MTProxy/archive/${MTPROXY_COMMIT}.tar.gz" -o /tmp/mtproxy.tar.gz \
  && mkdir -p /src \
  && tar -C /src --strip-components=1 -xzf /tmp/mtproxy.tar.gz \
  && rm /tmp/mtproxy.tar.gz \
+ && (cd /src && for p in /tmp/patches/*.patch; do patch -p1 < "$p"; done) \
  && make -C /src -j"$(nproc)" \
  && test -x /src/objs/bin/mtproto-proxy
 
@@ -76,6 +78,7 @@ ENV TPROXY_LISTEN=127.0.0.1:8080 \
     TPROXY_STATIC_ROUTES=exact \
     TPROXY_SITE_DIR=/srv/tproxy-site \
     MTPROXY_PORT=2398 \
+    MTPROXY_BIND_ADDR=127.0.0.1 \
     MTPROXY_STATS_PORT=8888 \
     MTPROXY_WORKERS=1 \
     MTPROXY_MAX_CONNECTIONS=4096 \

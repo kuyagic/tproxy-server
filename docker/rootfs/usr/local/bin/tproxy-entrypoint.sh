@@ -37,6 +37,12 @@ STATIC_ROUTES="${TPROXY_STATIC_ROUTES:-exact}"
 LIMITS_JSON="${TPROXY_LIMITS_JSON:-}"
 TIMEOUTS_JSON="${TPROXY_TIMEOUTS_JSON:-}"
 MTPROXY_NAT="${MTPROXY_NAT_ARGS:-}"
+# Bind address for the MTProxy -H listener (patched --http-bind option, see
+# patches/0002-mtproxy-http-bind.patch). The relay reaches it over 127.0.0.1
+# inside the same container, so loopback keeps the port off public interfaces
+# even with host networking. Unlike --address this does not touch outbound
+# connections to Telegram.
+MTPROXY_BIND_ADDR="${MTPROXY_BIND_ADDR:-127.0.0.1}"
 REFRESH_HOURS="${MTPROXY_REFRESH_HOURS:-24}"
 
 # ── Token key (persistent, never rotated by accident) ───────────────────────
@@ -142,9 +148,14 @@ MTPROXY_STATS_PORT="${MTPROXY_STATS_PORT:-8888}"
 MTPROXY_WORKERS="${MTPROXY_WORKERS:-1}"
 MTPROXY_MAX_CONNECTIONS="${MTPROXY_MAX_CONNECTIONS:-4096}"
 
+MTPROXY_BIND_ARGS=()
+if [[ -n "$MTPROXY_BIND_ADDR" ]]; then
+  MTPROXY_BIND_ARGS=(--http-bind "$MTPROXY_BIND_ADDR")
+fi
 start_mtproxy() {
   /opt/MTProxy/objs/bin/mtproto-proxy -u mtproxy \
     -p "$MTPROXY_STATS_PORT" -H "$MTPROXY_PORT" \
+    "${MTPROXY_BIND_ARGS[@]}" \
     -S "$SECRET" "${NAT_ARGS[@]}" \
     --aes-pwd "$SECRET_FILE" "$MULTI_FILE" \
     -M "$MTPROXY_WORKERS" -C "$MTPROXY_MAX_CONNECTIONS" &

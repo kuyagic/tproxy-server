@@ -249,6 +249,13 @@ Expected listeners are public Caddy on 80/443 and loopback relay listeners on
 8080/8081. Official MTProxy listens on 2398 because its upstream command has no bind
 address option; nftables must drop that port on every non-loopback interface.
 
+In the container image, `patches/0002-mtproxy-http-bind.patch` adds an
+`--http-bind <addr>` option to MTProxy so the `-H` port is bound to
+`MTPROXY_BIND_ADDR` (default `127.0.0.1`) instead of `0.0.0.0`. That keeps port
+2398 off the host's public interfaces even with `--network=host`. Set
+`MTPROXY_BIND_ADDR=` (empty) to restore the upstream listen-on-all behavior;
+`MTPROXY_PORT` changes the port number on both the relay backend and MTProxy.
+
 Confirm MTProxy is actually reaching Telegram, not merely listening. Its
 middle-end connections must stay up:
 
